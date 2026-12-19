@@ -31,6 +31,10 @@ pub enum ShiftAction {
         vm_name: String,
         launch_lg: bool,
     },
+    StopVm {
+        vm_name: String,
+        force: bool,
+    },
     LaunchLookingGlass,
     BootReset,
 }
@@ -176,6 +180,32 @@ pub fn build_plan(
                 should_detach_systemd: false,
                 warnings: Vec::new(),
                 steps,
+            })
+        }
+        ShiftAction::StopVm { vm_name, force } => {
+            let warnings = if *force {
+                vec!["强制断电销毁虚拟机可能导致未保存的数据丢失".into()]
+            } else {
+                Vec::new()
+            };
+            Ok(ExecutionPlan {
+                summary: if *force {
+                    format!("仅强制断电关闭虚拟机 {vm_name}（保持当前显卡状态）")
+                } else {
+                    format!("仅关闭虚拟机 {vm_name}（保持当前显卡状态）")
+                },
+                requires_root: false,
+                should_detach_systemd: false,
+                warnings,
+                steps: vec![PlanStep::StopVm {
+                    vm_name: vm_name.clone(),
+                    force: *force,
+                    description: if *force {
+                        format!("强制断电销毁虚拟机 {vm_name}")
+                    } else {
+                        format!("优雅关闭虚拟机 {vm_name}")
+                    },
+                }],
             })
         }
         ShiftAction::LaunchLookingGlass => Ok(ExecutionPlan {
@@ -1310,5 +1340,27 @@ mod tests {
         let cfg = AppConfig::from_snapshot(&snap);
         let plan = build_plan(&snap, &cfg, &ShiftAction::BootReset).unwrap();
         assert!(matches!(plan.steps.first(), Some(PlanStep::Noop { .. })));
+    }
+
+    #[test]
+    fn test_stop_vm_only_plan() {
+        let snap = mock_snapshot();
+        let cfg = AppConfig::from_snapshot(&snap);
+        let plan = build_plan(
+            &snap,
+            &cfg,
+            &ShiftAction::StopVm {
+                vm_name: "Win11".into(),
+                force: false,
+            },
+        )
+        .unwrap();
+        assert!(!plan.requires_root);
+        assert!(!plan.should_detach_systemd);
+        assert_eq!(plan.steps.len(), 1);
+        assert!(matches!(
+            plan.steps[0],
+            PlanStep::StopVm { force: false, .. }
+        ));
     }
 }

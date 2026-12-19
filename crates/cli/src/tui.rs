@@ -57,7 +57,7 @@ const MENU_ITEMS: &[MenuEntry] = &[
         key: "flow_vm",
         icon: "▣",
         title: "3. 虚拟机与 Looking Glass",
-        desc: "自动列出 libvirt 虚拟机，单独启动 VM 或拉起 Looking Glass",
+        desc: "自动列出 libvirt 虚拟机，单独启动、仅关闭 VM 或拉起 Looking Glass",
     },
     MenuEntry {
         key: "refresh",
@@ -721,6 +721,20 @@ impl TuiApp {
                 action: ModalChoiceAction::ConfirmPlan(ShiftAction::StartVm {
                     vm_name: vm.name.clone(),
                     launch_lg: false,
+                }),
+            });
+            options.push(ChoiceOption {
+                label: format!("仅关闭 {}{}（优雅关机，不还原显卡）", vm.name, mark),
+                action: ModalChoiceAction::ConfirmPlan(ShiftAction::StopVm {
+                    vm_name: vm.name.clone(),
+                    force: false,
+                }),
+            });
+            options.push(ChoiceOption {
+                label: format!("强制断电关闭 {}{}（不还原显卡）", vm.name, mark),
+                action: ModalChoiceAction::ConfirmPlan(ShiftAction::StopVm {
+                    vm_name: vm.name.clone(),
+                    force: true,
                 }),
             });
         }
@@ -1560,6 +1574,13 @@ fn action_to_cli_args(action: &ShiftAction) -> Vec<String> {
             let mut args = vec!["vm".into(), vm_name.clone()];
             if *launch_lg {
                 args.push("--lg".into());
+            }
+            args
+        }
+        ShiftAction::StopVm { vm_name, force } => {
+            let mut args = vec!["vm".into(), vm_name.clone(), "--stop".into()];
+            if *force {
+                args.push("--force".into());
             }
             args
         }

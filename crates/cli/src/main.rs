@@ -93,9 +93,15 @@ enum Commands {
         #[arg(long, hide = true)]
         worker: bool,
     },
-    /// 启动指定虚拟机（可选拉起 Looking Glass）
+    /// 启动或仅关闭指定虚拟机（可选拉起 Looking Glass）
     Vm {
         name: String,
+        /// 仅关闭虚拟机（优雅关机，不还原显卡）
+        #[arg(long)]
+        stop: bool,
+        /// 配合 --stop 使用：强制断电销毁虚拟机
+        #[arg(long)]
+        force: bool,
         #[arg(long)]
         lg: bool,
         #[arg(long)]
@@ -204,20 +210,26 @@ fn main() -> ExitCode {
         }
         Some(Commands::Vm {
             name,
+            stop,
+            force,
             lg,
             dry_run,
             json,
             worker,
-        }) => run_action(
-            ShiftAction::StartVm {
-                vm_name: name,
-                launch_lg: lg,
-            },
-            dry_run,
-            json,
-            worker,
-            &[],
-        ),
+        }) => {
+            let action = if stop {
+                ShiftAction::StopVm {
+                    vm_name: name,
+                    force,
+                }
+            } else {
+                ShiftAction::StartVm {
+                    vm_name: name,
+                    launch_lg: lg,
+                }
+            };
+            run_action(action, dry_run, json, worker, &[])
+        }
         Some(Commands::Lg {
             dry_run,
             json,
