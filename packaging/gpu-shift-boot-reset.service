@@ -4,7 +4,7 @@ Before=niri.service hyprland-session.target
 
 [Service]
 Type=oneshot
-ExecStart=/usr/local/bin/gpu-shift boot-reset
+ExecStart=%h/.local/bin/gpu-shift boot-reset
 
 [Install]
 WantedBy=niri.service hyprland-session.target

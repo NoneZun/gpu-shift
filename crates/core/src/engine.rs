@@ -48,6 +48,14 @@ pub enum PlanStep {
         compositor: CompositorKind,
         description: String,
     },
+    BootResetCompositorFiles {
+        compositor: CompositorKind,
+        sentinel_path: String,
+        description: String,
+    },
+    Noop {
+        description: String,
+    },
     StopVm {
         vm_name: String,
         force: bool,
@@ -100,6 +108,8 @@ impl PlanStep {
         match self {
             Self::SwitchCompositor { description, .. }
             | Self::RestoreCompositorDefault { description, .. }
+            | Self::BootResetCompositorFiles { description, .. }
+            | Self::Noop { description }
             | Self::StopVm { description, .. }
             | Self::StopGpuUsers { description, .. }
             | Self::UnbindDriver { description, .. }
@@ -181,17 +191,89 @@ pub fn build_plan(
                 description: "拉起 Looking Glass 客户端".into(),
             }],
         }),
-        ShiftAction::BootReset => Ok(ExecutionPlan {
-            summary: "恢复桌面合成器默认多显配置".into(),
+        ShiftAction::BootReset => build_boot_reset_plan(snap, cfg),
+    }
+}
+
+fn boot_reset_sentinel_path() -> String {
+    if let Ok(rt) = std::env::var("XDG_RUNTIME_DIR") {
+        if !rt.is_empty() {
+            return format!("{rt}/gpu-shift-boot-reset.done");
+        }
+    }
+    "/tmp/gpu-shift-boot-reset.done".to_string()
+}
+
+fn has_active_lock() -> bool {
+    for candidate in [LOCK_FILE_PRIMARY, LOCK_FILE_FALLBACK] {
+        if let Ok(pid_str) = fs::read_to_string(candidate) {
+            if let Ok(pid) = pid_str.trim().parse::<u32>() {
+                if Path::new(&format!("/proc/{pid}")).exists() {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+fn build_boot_reset_plan(snap: &SystemSnapshot, cfg: &AppConfig) -> Result<ExecutionPlan, String> {
+    let sentinel = boot_reset_sentinel_path();
+
+    // 保底 1：同一次开机仅执行一次，避免正常热切重启合成器时被误重置
+    if Path::new(&sentinel).exists() {
+        return Ok(ExecutionPlan {
+            summary: "开机双显重置（本次开机已执行，自动跳过）".into(),
             requires_root: false,
             should_detach_systemd: false,
             warnings: Vec::new(),
-            steps: vec![PlanStep::RestoreCompositorDefault {
-                compositor: cfg.compositor,
-                description: format!("清除 {} 的直通覆盖配置并恢复默认", cfg.compositor.label()),
+            steps: vec![PlanStep::Noop {
+                description: format!("检测到本次开机哨兵 {sentinel}，跳过重复重置"),
             }],
-        }),
+        });
     }
+
+    // 保底 2：若当前有切换锁或任意显卡已绑在 vfio-pci，跳过重置
+    if has_active_lock() {
+        return Ok(ExecutionPlan {
+            summary: "开机双显重置（检测到活跃切换任务，自动跳过）".into(),
+            requires_root: false,
+            should_detach_systemd: false,
+            warnings: Vec::new(),
+            steps: vec![PlanStep::Noop {
+                description: "检测到活跃的 gpu-shift 锁文件，跳过重置".into(),
+            }],
+        });
+    }
+    if let Some(vfio_gpu) = snap.gpus.iter().find(|g| g.is_vfio()) {
+        return Ok(ExecutionPlan {
+            summary: "开机双显重置（检测到显卡正处于 VFIO 状态，自动跳过）".into(),
+            requires_root: false,
+            should_detach_systemd: false,
+            warnings: Vec::new(),
+            steps: vec![PlanStep::Noop {
+                description: format!(
+                    "检测到 {} ({}) 绑定在 vfio-pci，跳过重置",
+                    vfio_gpu.name, vfio_gpu.address
+                ),
+            }],
+        });
+    }
+
+    Ok(ExecutionPlan {
+        summary: "开机自动恢复桌面合成器默认双显配置".into(),
+        requires_root: false,
+        should_detach_systemd: false,
+        warnings: Vec::new(),
+        steps: vec![PlanStep::BootResetCompositorFiles {
+            compositor: cfg.compositor,
+            sentinel_path: sentinel.clone(),
+            description: format!(
+                "清除 {} 的直通覆盖配置（不重启合成器）并写入本次开机哨兵 {sentinel}",
+                cfg.compositor.label()
+            ),
+        }],
+    })
 }
 
 fn find_gpu<'a>(snap: &'a SystemSnapshot, pci_addr: &str) -> Result<&'a GpuDevice, String> {
@@ -659,8 +741,19 @@ fn run_step(step: &PlanStep) -> Result<(), String> {
             ..
         } => apply_compositor_switch(*compositor, render_gpu, ignore_gpu.as_deref()),
         PlanStep::RestoreCompositorDefault { compositor, .. } => {
-            restore_compositor_default(*compositor)
+            restore_compositor_default(*compositor, true)
         }
+        PlanStep::BootResetCompositorFiles {
+            compositor,
+            sentinel_path,
+            ..
+        } => {
+            restore_compositor_default(*compositor, false)?;
+            let _ = fs::write(sentinel_path, "done
+");
+            Ok(())
+        }
+        PlanStep::Noop { .. } => Ok(()),
         PlanStep::StopVm { vm_name, force, .. } => {
             let sub = if *force { "destroy" } else { "shutdown" };
             let _ = run_cmd("virsh", &["-c", "qemu:///system", sub, vm_name]);
@@ -848,7 +941,7 @@ fn apply_compositor_switch(
     }
 }
 
-fn restore_compositor_default(kind: CompositorKind) -> Result<(), String> {
+fn restore_compositor_default(kind: CompositorKind, restart: bool) -> Result<(), String> {
     let home = std::env::var("HOME").unwrap_or_else(|_| "/tmp".into());
     match kind {
         CompositorKind::Niri => {
@@ -857,8 +950,11 @@ fn restore_compositor_default(kind: CompositorKind) -> Result<(), String> {
                 fs::write(&dropin, "// Managed by gpu-shift (default)\n")
                     .map_err(|e| e.to_string())?;
             }
-            run_cmd("niri", &["validate"])?;
-            run_cmd("systemctl", &["--user", "restart", "niri.service"])
+            if restart {
+                run_cmd("niri", &["validate"])?;
+                run_cmd("systemctl", &["--user", "restart", "niri.service"])?;
+            }
+            Ok(())
         }
         CompositorKind::Hyprland => {
             let dropin = format!("{home}/.config/hypr/gpu-shift.conf");
@@ -866,7 +962,9 @@ fn restore_compositor_default(kind: CompositorKind) -> Result<(), String> {
                 fs::write(&dropin, "# Managed by gpu-shift (default)\n")
                     .map_err(|e| e.to_string())?;
             }
-            let _ = run_cmd("hyprctl", &["reload"]);
+            if restart {
+                let _ = run_cmd("hyprctl", &["reload"]);
+            }
             Ok(())
         }
         CompositorKind::Sway => {
@@ -1003,5 +1101,14 @@ mod tests {
     fn test_hostdev_xml() {
         let xml = build_hostdev_xml("0000:01:00.0").unwrap();
         assert!(xml.contains("domain='0x0000' bus='0x01' slot='0x00' function='0x0'"));
+    }
+
+    #[test]
+    fn test_boot_reset_skips_when_vfio_active() {
+        let mut snap = mock_snapshot();
+        snap.gpus[0].driver = Some("vfio-pci".into());
+        let cfg = AppConfig::from_snapshot(&snap);
+        let plan = build_plan(&snap, &cfg, &ShiftAction::BootReset).unwrap();
+        assert!(matches!(plan.steps.first(), Some(PlanStep::Noop { .. })));
     }
 }
