@@ -936,8 +936,18 @@ fn run_step(step: &PlanStep) -> Result<(), String> {
         }
         PlanStep::Noop { .. } => Ok(()),
         PlanStep::StopVm { vm_name, force, .. } => {
+            let cur_state = Command::new("virsh")
+                .env("LC_ALL", "C")
+                .args(["-c", "qemu:///system", "domstate", vm_name])
+                .output()
+                .ok()
+                .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+                .unwrap_or_default();
+            if cur_state == "shut off" {
+                return Ok(());
+            }
             let sub = if *force { "destroy" } else { "shutdown" };
-            let _ = run_cmd("virsh", &["-c", "qemu:///system", sub, vm_name]);
+            run_cmd("virsh", &["-c", "qemu:///system", sub, vm_name])?;
             if !*force {
                 for _ in 0..30 {
                     thread::sleep(Duration::from_secs(1));
@@ -950,6 +960,9 @@ fn run_step(step: &PlanStep) -> Result<(), String> {
                         return Ok(());
                     }
                 }
+                return Err(format!(
+                    "虚拟机 {vm_name} 在 30 秒内未完成优雅关机（可能被锁屏或未响应 ACPI），请改用「强制断电关闭」"
+                ));
             }
             Ok(())
         }

@@ -11,7 +11,7 @@ use gpu_shift_core::compositor::CompositorKind;
 use gpu_shift_core::config::AppConfig;
 use gpu_shift_core::doctor::{run_doctor, CheckStatus};
 use gpu_shift_core::engine::{
-    build_plan, execute_plan, spawn_detached_worker, ExecutionPlan, ShiftAction,
+    build_plan, execute_plan, spawn_detached_worker, ExecutionOutcome, ExecutionPlan, ShiftAction,
 };
 use gpu_shift_core::pci::GpuRole;
 use gpu_shift_core::theme::{DmsTheme, Rgb};
@@ -26,6 +26,7 @@ use ratatui::widgets::{
 use ratatui::{Frame, Terminal};
 use std::fs::File;
 use std::io::{self, Read, Seek, SeekFrom};
+use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 fn rgb(c: Rgb) -> Color {
@@ -125,6 +126,7 @@ pub struct TuiApp {
     last_refresh: Instant,
     last_log_poll: Instant,
     log_offset: u64,
+    bg_rx: Option<mpsc::Receiver<ExecutionOutcome>>,
     menu_inner: Cell<Rect>,
     modal_outer: Cell<Rect>,
     modal_list_area: Cell<Rect>,
@@ -172,6 +174,7 @@ impl TuiApp {
             last_refresh: Instant::now(),
             last_log_poll: Instant::now(),
             log_offset,
+            bg_rx: None,
             menu_inner: Cell::new(Rect::default()),
             modal_outer: Cell::new(Rect::default()),
             modal_list_area: Cell::new(Rect::default()),
@@ -205,6 +208,26 @@ impl TuiApp {
                 if !trimmed.is_empty() {
                     self.push_log(trimmed.to_string());
                 }
+            }
+        }
+    }
+
+    pub fn poll_bg_task(&mut self) {
+        let result = match &self.bg_rx {
+            Some(rx) => match rx.try_recv() {
+                Ok(out) => Some(Some(out)),
+                Err(mpsc::TryRecvError::Empty) => None,
+                Err(mpsc::TryRecvError::Disconnected) => Some(None),
+            },
+            None => None,
+        };
+        if let Some(maybe_out) = result {
+            self.bg_rx = None;
+            if let Some(out) = maybe_out {
+                for l in out.logs {
+                    self.push_log(l);
+                }
+                self.refresh();
             }
         }
     }
@@ -440,11 +463,22 @@ impl TuiApp {
                                 }
                             }
                         } else {
-                            let out = execute_plan(plan, false, &self.config.log_file);
-                            for l in out.logs {
-                                self.push_log(l);
+                            if self.bg_rx.is_some() {
+                                self.push_log("[WARN] 已有后台任务正在执行，请等待完成后再操作");
+                            } else {
+                                let plan_clone = plan.clone();
+                                let log_file = self.config.log_file.clone();
+                                self.push_log(format!(
+                                    "[INFO] 正在后台执行: {}（界面保持可交互）",
+                                    plan_clone.summary
+                                ));
+                                let (tx, rx) = mpsc::channel();
+                                self.bg_rx = Some(rx);
+                                std::thread::spawn(move || {
+                                    let out = execute_plan(&plan_clone, false, &log_file);
+                                    let _ = tx.send(out);
+                                });
                             }
-                            self.refresh();
                         }
                     }
                     _ => {}
@@ -1668,6 +1702,7 @@ fn run_event_loop(
     while !app.should_quit {
         terminal.draw(|f| app.draw(f))?;
 
+        app.poll_bg_task();
         if app.last_log_poll.elapsed() >= Duration::from_millis(400) {
             app.poll_log_file();
         }
