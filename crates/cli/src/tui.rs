@@ -160,6 +160,7 @@ impl TuiApp {
             doc.pass_count, doc.warn_count, doc.fail_count
         ));
 
+        let log_offset = std::fs::metadata(&config.log_file).map(|m| m.len()).unwrap_or(0);
         Self {
             theme,
             snapshot,
@@ -170,7 +171,7 @@ impl TuiApp {
             should_quit: false,
             last_refresh: Instant::now(),
             last_log_poll: Instant::now(),
-            log_offset: std::fs::metadata(&config.log_file).map(|m| m.len()).unwrap_or(0),
+            log_offset,
             menu_inner: Cell::new(Rect::default()),
             modal_outer: Cell::new(Rect::default()),
             modal_list_area: Cell::new(Rect::default()),
