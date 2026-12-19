@@ -833,7 +833,7 @@ pub fn build_hostdev_xml(pci_addr: &str) -> Result<String, String> {
     ))
 }
 
-fn vm_has_hostdev(vm_name: &str, pci_addr: &str) -> bool {
+pub fn xml_has_pci_hostdev(xml: &str, pci_addr: &str) -> bool {
     let parts: Vec<&str> = pci_addr.split(':').collect();
     if parts.len() != 3 {
         return false;
@@ -841,15 +841,45 @@ fn vm_has_hostdev(vm_name: &str, pci_addr: &str) -> bool {
     let Some((slot, func)) = parts[2].split_once('.') else {
         return false;
     };
-    let needle = format!(
-        "bus='0x{}' slot='0x{}' function='0x{}'",
-        parts[1], slot, func
-    );
+    let domain = parts[0];
+    let bus = parts[1];
+
+    let mut rest = xml;
+    while let Some(start) = rest.find("<hostdev") {
+        let block_rest = &rest[start..];
+        let Some(end) = block_rest.find("</hostdev>") else {
+            break;
+        };
+        let block = &block_rest[..end];
+        if let Some(src_start) = block.find("<source") {
+            if let Some(src_end) = block[src_start..].find("</source>") {
+                let source = &block[src_start..src_start + src_end];
+                let has_attr = |k: &str, v: &str| {
+                    source.contains(&format!("{k}='0x{v}'"))
+                        || source.contains(&format!("{k}=\"0x{v}\""))
+                };
+                if has_attr("domain", domain)
+                    && has_attr("bus", bus)
+                    && has_attr("slot", slot)
+                    && has_attr("function", func)
+                {
+                    return true;
+                }
+            }
+        }
+        rest = &block_rest[end + "</hostdev>".len()..];
+    }
+    false
+}
+
+fn vm_has_hostdev(vm_name: &str, pci_addr: &str) -> bool {
     Command::new("virsh")
         .env("LC_ALL", "C")
         .args(["-c", "qemu:///system", "dumpxml", vm_name])
         .output()
-        .map(|o| o.status.success() && String::from_utf8_lossy(&o.stdout).contains(&needle))
+        .map(|o| {
+            o.status.success() && xml_has_pci_hostdev(&String::from_utf8_lossy(&o.stdout), pci_addr)
+        })
         .unwrap_or(false)
 }
 
@@ -1007,6 +1037,26 @@ fn run_step(step: &PlanStep) -> Result<(), String> {
         PlanStep::LaunchLookingGlass { .. } => {
             let u = resolve_desktop_user();
             if run_as_desktop_user(&u, "systemctl", &["--user", "restart", "looking-glass"]).is_ok() {
+                return Ok(());
+            }
+            let _ = run_as_desktop_user(
+                &u,
+                "systemctl",
+                &["--user", "stop", "gpu-shift-looking-glass"],
+            );
+            if run_as_desktop_user(
+                &u,
+                "systemd-run",
+                &[
+                    "--user",
+                    "--collect",
+                    "--unit=gpu-shift-looking-glass",
+                    "--description=gpu-shift Looking Glass client",
+                    "looking-glass-client",
+                ],
+            )
+            .is_ok()
+            {
                 return Ok(());
             }
             run_as_desktop_user(&u, "sh", &["-c", "nohup looking-glass-client >/dev/null 2>&1 &"])
@@ -1228,6 +1278,29 @@ mod tests {
     fn test_hostdev_xml() {
         let xml = build_hostdev_xml("0000:01:00.0").unwrap();
         assert!(xml.contains("domain='0x0000' bus='0x01' slot='0x00' function='0x0'"));
+    }
+
+    #[test]
+    fn test_xml_has_pci_hostdev_ignores_guest_addresses() {
+        let sample = r#"
+<domain type='kvm'>
+  <devices>
+    <interface type='network'>
+      <model type='e1000e'/>
+      <address type='pci' domain='0x0000' bus='0x01' slot='0x00' function='0x0'/>
+    </interface>
+    <hostdev mode='subsystem' type='pci' managed='yes'>
+      <source>
+        <address domain='0x0000' bus='0x01' slot='0x00' function='0x1'/>
+      </source>
+      <address type='pci' domain='0x0000' bus='0x05' slot='0x00' function='0x0'/>
+    </hostdev>
+  </devices>
+</domain>
+"#;
+        assert!(!xml_has_pci_hostdev(sample, "0000:01:00.0"));
+        assert!(xml_has_pci_hostdev(sample, "0000:01:00.1"));
+        assert!(!xml_has_pci_hostdev(sample, "0000:05:00.0"));
     }
 
     #[test]
