@@ -1,0 +1,28 @@
+# Maintainer: NoneZun
+pkgname=gpu-shift
+pkgver=0.1.0
+pkgrel=1
+pkgdesc="Out-of-the-box Linux GPU passthrough & VFIO hot-swap CLI/TUI written in Rust"
+arch=('x86_64')
+license=('MIT')
+depends=('pciutils')
+makedepends=('cargo')
+optdepends=(
+  'libvirt: VM lifecycle integration via virsh'
+  'looking-glass: Seamless VM display output via KVMFR'
+  'niri: Native compositor render-node switching'
+  'hyprland: Native AQ_DRM_DEVICES switching'
+)
+source=()
+
+build() {
+  cd "$startdir/.."
+  cargo build --release --locked
+}
+
+package() {
+  cd "$startdir/.."
+  install -Dm755 "target/release/gpu-shift" "$pkgdir/usr/bin/gpu-shift"
+  install -Dm644 "packaging/gpu-shift-boot-reset.service" \
+    "$pkgdir/usr/lib/systemd/user/gpu-shift-boot-reset.service"
+}

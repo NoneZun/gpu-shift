@@ -1,0 +1,18 @@
+[package]
+name = "gpu-shift"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Out-of-the-box Linux GPU passthrough CLI & Ratatui TUI"
+
+[[bin]]
+name = "gpu-shift"
+path = "src/main.rs"
+
+[dependencies]
+gpu-shift-core = { path = "../core" }
+clap.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+ratatui.workspace = true
+crossterm.workspace = true

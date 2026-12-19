@@ -1,0 +1,10 @@
+[Unit]
+Description=Reset desktop compositor GPU override on boot (gpu-shift)
+Before=niri.service hyprland-session.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/bin/gpu-shift boot-reset
+
+[Install]
+WantedBy=niri.service hyprland-session.target
