@@ -535,6 +535,119 @@ fn build_attach_plan(
     })
 }
 
+#[derive(Debug, Clone)]
+struct DesktopUserEnv {
+    user: String,
+    uid: String,
+    home: String,
+    runtime_dir: String,
+    wayland_display: Option<String>,
+}
+
+fn resolve_desktop_user() -> DesktopUserEnv {
+    let user = std::env::var("GPU_SHIFT_USER")
+        .or_else(|_| std::env::var("SUDO_USER"))
+        .or_else(|_| std::env::var("USER"))
+        .unwrap_or_else(|_| "root".into());
+
+    let uid = std::env::var("GPU_SHIFT_UID").unwrap_or_else(|_| {
+        Command::new("id")
+            .args(["-u", &user])
+            .output()
+            .ok()
+            .filter(|o| o.status.success())
+            .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "1000".into())
+    });
+
+    let home = std::env::var("GPU_SHIFT_HOME").unwrap_or_else(|_| {
+        if user == "root" {
+            "/root".into()
+        } else {
+            Command::new("getent")
+                .args(["passwd", &user])
+                .output()
+                .ok()
+                .filter(|o| o.status.success())
+                .and_then(|o| {
+                    String::from_utf8_lossy(&o.stdout)
+                        .split(':')
+                        .nth(5)
+                        .map(|s| s.trim().to_string())
+                })
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| format!("/home/{user}"))
+        }
+    });
+
+    let runtime_dir = std::env::var("GPU_SHIFT_RUNTIME_DIR")
+        .or_else(|_| std::env::var("XDG_RUNTIME_DIR"))
+        .unwrap_or_else(|_| format!("/run/user/{uid}"));
+
+    let wayland_display = std::env::var("GPU_SHIFT_WAYLAND_DISPLAY")
+        .or_else(|_| std::env::var("WAYLAND_DISPLAY"))
+        .ok()
+        .filter(|s| !s.is_empty());
+
+    DesktopUserEnv {
+        user,
+        uid,
+        home,
+        runtime_dir,
+        wayland_display,
+    }
+}
+
+fn run_as_desktop_user(u: &DesktopUserEnv, bin: &str, args: &[&str]) -> Result<(), String> {
+    let bus = format!("unix:path={}/bus", u.runtime_dir);
+    let mut env_args: Vec<String> = vec![
+        format!("HOME={}", u.home),
+        format!("XDG_RUNTIME_DIR={}", u.runtime_dir),
+        format!("DBUS_SESSION_BUS_ADDRESS={bus}"),
+    ];
+    if let Some(wd) = &u.wayland_display {
+        env_args.push(format!("WAYLAND_DISPLAY={wd}"));
+    }
+
+    let current_uid = Command::new("id")
+        .arg("-u")
+        .output()
+        .ok()
+        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+        .unwrap_or_default();
+
+    let mut cmd = if current_uid == "0" && u.user != "root" {
+        let mut c = Command::new("runuser");
+        c.args(["-u", &u.user, "--", "env"]);
+        c.args(&env_args);
+        c.arg(bin);
+        c
+    } else {
+        let mut c = Command::new("env");
+        c.args(&env_args);
+        c.arg(bin);
+        c
+    };
+    cmd.args(args);
+
+    let out = cmd
+        .output()
+        .map_err(|e| format!("无法以用户 {} 执行 {bin}: {e}", u.user))?;
+    if out.status.success() {
+        Ok(())
+    } else {
+        let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+        let stdout = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        Err(format!(
+            "{bin} {} 退出码 {:?}: {}",
+            args.join(" "),
+            out.status.code(),
+            if !stderr.is_empty() { stderr } else { stdout }
+        ))
+    }
+}
+
 /// 通过 systemd-run 把当前可执行文件的子命令投递到独立后台单元，避免重启桌面合成器中断任务。
 pub fn spawn_detached_worker(cli_args: &[String]) -> Result<String, String> {
     let exe = std::env::current_exe().map_err(|e| format!("无法获取当前程序路径: {e}"))?;
@@ -543,6 +656,7 @@ pub fn spawn_detached_worker(cli_args: &[String]) -> Result<String, String> {
         .map(|d| d.as_secs())
         .unwrap_or(0);
     let unit = format!("gpu-shift-worker-{ts}");
+    let u = resolve_desktop_user();
 
     let mut cmd = Command::new("systemd-run");
     cmd.args([
@@ -552,6 +666,13 @@ pub fn spawn_detached_worker(cli_args: &[String]) -> Result<String, String> {
         "--description",
         "gpu-shift detached GPU switch worker",
     ]);
+    cmd.arg(format!("--setenv=GPU_SHIFT_USER={}", u.user));
+    cmd.arg(format!("--setenv=GPU_SHIFT_UID={}", u.uid));
+    cmd.arg(format!("--setenv=GPU_SHIFT_HOME={}", u.home));
+    cmd.arg(format!("--setenv=GPU_SHIFT_RUNTIME_DIR={}", u.runtime_dir));
+    if let Some(wd) = &u.wayland_display {
+        cmd.arg(format!("--setenv=GPU_SHIFT_WAYLAND_DISPLAY={wd}"));
+    }
     cmd.arg(&exe);
     cmd.args(cli_args);
     cmd.arg("--worker");
@@ -772,17 +893,26 @@ fn run_step(step: &PlanStep) -> Result<(), String> {
             }
             Ok(())
         }
-        PlanStep::StopGpuUsers { pids, .. } => {
-            if pids.is_empty() {
+        PlanStep::StopGpuUsers { pci_addr, .. } => {
+            // 等待合成器重启释放旧卡，再实时重扫占卡进程，避免使用重启前的陈旧 PID
+            thread::sleep(Duration::from_secs(2));
+            let mut gpus = crate::pci::discover_gpus();
+            crate::proc_scan::populate_gpu_users(&mut gpus);
+            let live_pids: Vec<u32> = gpus
+                .iter()
+                .find(|g| g.address == *pci_addr)
+                .map(|g| g.users.iter().map(|u| u.pid).collect())
+                .unwrap_or_default();
+            if live_pids.is_empty() {
                 return Ok(());
             }
-            for pid in pids {
+            for pid in &live_pids {
                 let _ = Command::new("kill")
                     .args(["-TERM", &pid.to_string()])
                     .status();
             }
             thread::sleep(Duration::from_secs(2));
-            for pid in pids {
+            for pid in &live_pids {
                 if Path::new(&format!("/proc/{pid}")).exists() {
                     let _ = Command::new("kill")
                         .args(["-KILL", &pid.to_string()])
@@ -875,20 +1005,26 @@ fn run_step(step: &PlanStep) -> Result<(), String> {
             run_cmd("virsh", &["-c", "qemu:///system", "start", vm_name])
         }
         PlanStep::LaunchLookingGlass { .. } => {
-            let status = Command::new("systemctl")
-                .args(["--user", "restart", "looking-glass"])
-                .status();
-            if let Ok(s) = status {
-                if s.success() {
-                    return Ok(());
-                }
+            let u = resolve_desktop_user();
+            if run_as_desktop_user(&u, "systemctl", &["--user", "restart", "looking-glass"]).is_ok() {
+                return Ok(());
             }
-            Command::new("looking-glass-client")
-                .spawn()
-                .map(|_| ())
-                .map_err(|e| format!("启动 looking-glass-client 失败: {e}"))
+            run_as_desktop_user(&u, "sh", &["-c", "nohup looking-glass-client >/dev/null 2>&1 &"])
         }
     }
+}
+
+fn write_user_file(u: &DesktopUserEnv, path: &str, body: &str) -> Result<(), String> {
+    if let Some(parent) = Path::new(path).parent() {
+        fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+    }
+    fs::write(path, body).map_err(|e| e.to_string())?;
+    if u.user != "root" {
+        let _ = Command::new("chown")
+            .args([&format!("{}:{}", u.user, u.user), path])
+            .status();
+    }
+    Ok(())
 }
 
 fn apply_compositor_switch(
@@ -896,7 +1032,8 @@ fn apply_compositor_switch(
     render_gpu: &str,
     ignore_gpu: Option<&str>,
 ) -> Result<(), String> {
-    let home = std::env::var("HOME").unwrap_or_else(|_| "/tmp".into());
+    let u = resolve_desktop_user();
+    let home = &u.home;
     match kind {
         CompositorKind::Niri => {
             let dropin = format!("{home}/.config/niri/gpu-shift.kdl");
@@ -909,32 +1046,23 @@ fn apply_compositor_switch(
                 ));
             }
             body.push_str("}\n");
-            if let Some(parent) = Path::new(&dropin).parent() {
-                fs::create_dir_all(parent).map_err(|e| e.to_string())?;
-            }
-            fs::write(&dropin, body).map_err(|e| e.to_string())?;
-            run_cmd("niri", &["validate"])?;
-            run_cmd("systemctl", &["--user", "restart", "niri.service"])
+            write_user_file(&u, &dropin, &body)?;
+            run_as_desktop_user(&u, "niri", &["validate"])?;
+            run_as_desktop_user(&u, "systemctl", &["--user", "restart", "niri.service"])
         }
         CompositorKind::Hyprland => {
             let dropin = format!("{home}/.config/hypr/gpu-shift.conf");
             let body = format!(
                 "# Managed by gpu-shift\nenv = AQ_DRM_DEVICES,/dev/dri/by-path/pci-{render_gpu}-card\n"
             );
-            if let Some(parent) = Path::new(&dropin).parent() {
-                fs::create_dir_all(parent).map_err(|e| e.to_string())?;
-            }
-            fs::write(&dropin, body).map_err(|e| e.to_string())?;
-            let _ = run_cmd("hyprctl", &["reload"]);
+            write_user_file(&u, &dropin, &body)?;
+            let _ = run_as_desktop_user(&u, "hyprctl", &["reload"]);
             Ok(())
         }
         CompositorKind::Sway => {
             let dropin = format!("{home}/.config/sway/gpu-shift.env");
             let body = format!("WLR_DRM_DEVICES=/dev/dri/by-path/pci-{render_gpu}-card\n");
-            if let Some(parent) = Path::new(&dropin).parent() {
-                fs::create_dir_all(parent).map_err(|e| e.to_string())?;
-            }
-            fs::write(&dropin, body).map_err(|e| e.to_string())?;
+            write_user_file(&u, &dropin, &body)?;
             Ok(())
         }
         _ => Ok(()),
@@ -942,28 +1070,27 @@ fn apply_compositor_switch(
 }
 
 fn restore_compositor_default(kind: CompositorKind, restart: bool) -> Result<(), String> {
-    let home = std::env::var("HOME").unwrap_or_else(|_| "/tmp".into());
+    let u = resolve_desktop_user();
+    let home = &u.home;
     match kind {
         CompositorKind::Niri => {
             let dropin = format!("{home}/.config/niri/gpu-shift.kdl");
             if Path::new(&dropin).exists() {
-                fs::write(&dropin, "// Managed by gpu-shift (default)\n")
-                    .map_err(|e| e.to_string())?;
+                write_user_file(&u, &dropin, "// Managed by gpu-shift (default)\n")?;
             }
             if restart {
-                run_cmd("niri", &["validate"])?;
-                run_cmd("systemctl", &["--user", "restart", "niri.service"])?;
+                run_as_desktop_user(&u, "niri", &["validate"])?;
+                run_as_desktop_user(&u, "systemctl", &["--user", "restart", "niri.service"])?;
             }
             Ok(())
         }
         CompositorKind::Hyprland => {
             let dropin = format!("{home}/.config/hypr/gpu-shift.conf");
             if Path::new(&dropin).exists() {
-                fs::write(&dropin, "# Managed by gpu-shift (default)\n")
-                    .map_err(|e| e.to_string())?;
+                write_user_file(&u, &dropin, "# Managed by gpu-shift (default)\n")?;
             }
             if restart {
-                let _ = run_cmd("hyprctl", &["reload"]);
+                let _ = run_as_desktop_user(&u, "hyprctl", &["reload"]);
             }
             Ok(())
         }

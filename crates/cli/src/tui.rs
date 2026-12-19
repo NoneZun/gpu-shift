@@ -24,7 +24,8 @@ use ratatui::widgets::{
     Block, BorderType, Borders, Clear, List, ListItem, ListState, Paragraph, Wrap,
 };
 use ratatui::{Frame, Terminal};
-use std::io;
+use std::fs::File;
+use std::io::{self, Read, Seek, SeekFrom};
 use std::time::{Duration, Instant};
 
 fn rgb(c: Rgb) -> Color {
@@ -122,6 +123,8 @@ pub struct TuiApp {
     modal: Option<ActiveModal>,
     pub should_quit: bool,
     last_refresh: Instant,
+    last_log_poll: Instant,
+    log_offset: u64,
     menu_inner: Cell<Rect>,
     modal_outer: Cell<Rect>,
     modal_list_area: Cell<Rect>,
@@ -166,9 +169,42 @@ impl TuiApp {
             modal: None,
             should_quit: false,
             last_refresh: Instant::now(),
+            last_log_poll: Instant::now(),
+            log_offset: std::fs::metadata(&config.log_file).map(|m| m.len()).unwrap_or(0),
             menu_inner: Cell::new(Rect::default()),
             modal_outer: Cell::new(Rect::default()),
             modal_list_area: Cell::new(Rect::default()),
+        }
+    }
+
+
+    pub fn poll_log_file(&mut self) {
+        self.last_log_poll = Instant::now();
+        let Ok(mut f) = File::open(&self.config.log_file) else {
+            return;
+        };
+        let Ok(meta) = f.metadata() else {
+            return;
+        };
+        let len = meta.len();
+        if len < self.log_offset {
+            self.log_offset = 0;
+        }
+        if len == self.log_offset {
+            return;
+        }
+        if f.seek(SeekFrom::Start(self.log_offset)).is_err() {
+            return;
+        }
+        let mut buf = String::new();
+        if f.read_to_string(&mut buf).is_ok() {
+            self.log_offset = len;
+            for line in buf.lines() {
+                let trimmed = line.trim_end();
+                if !trimmed.is_empty() {
+                    self.push_log(trimmed.to_string());
+                }
+            }
         }
     }
 
@@ -1610,6 +1646,9 @@ fn run_event_loop(
     while !app.should_quit {
         terminal.draw(|f| app.draw(f))?;
 
+        if app.last_log_poll.elapsed() >= Duration::from_millis(400) {
+            app.poll_log_file();
+        }
         if app.last_refresh.elapsed() >= Duration::from_secs(3) && app.modal.is_none() {
             app.refresh();
         }
