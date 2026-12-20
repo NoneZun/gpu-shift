@@ -775,6 +775,19 @@ fn acquire_lock() -> Result<LockGuard, String> {
 
 /// 执行计划。`dry_run = true` 时只输出每一步的详细日志，不做任何系统写入。
 pub fn execute_plan(plan: &ExecutionPlan, dry_run: bool, log_file: &str) -> ExecutionOutcome {
+    execute_plan_with_progress(plan, dry_run, log_file, |_, _, _| {})
+}
+
+/// 执行计划并通过回调实时汇报每一步进度 `(current_step, total_steps, description)`。
+pub fn execute_plan_with_progress<F>(
+    plan: &ExecutionPlan,
+    dry_run: bool,
+    log_file: &str,
+    mut on_step: F,
+) -> ExecutionOutcome
+where
+    F: FnMut(usize, usize, &str),
+{
     let mut logs = Vec::new();
     logs.push(format!("== {} ==", plan.summary));
     if plan.should_detach_systemd {
@@ -820,6 +833,7 @@ pub fn execute_plan(plan: &ExecutionPlan, dry_run: bool, log_file: &str) -> Exec
     let mut all_ok = true;
     for (idx, step) in plan.steps.iter().enumerate() {
         let header = format!("[{}/{}] {}", idx + 1, plan.steps.len(), step.description());
+        on_step(idx + 1, plan.steps.len(), step.description());
         append_log_file(log_file, &header);
         logs.push(header);
 

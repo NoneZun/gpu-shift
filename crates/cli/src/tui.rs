@@ -11,7 +11,8 @@ use gpu_shift_core::compositor::CompositorKind;
 use gpu_shift_core::config::AppConfig;
 use gpu_shift_core::doctor::{run_doctor, CheckStatus};
 use gpu_shift_core::engine::{
-    build_plan, execute_plan, spawn_detached_worker, ExecutionOutcome, ExecutionPlan, ShiftAction,
+    build_plan, execute_plan, execute_plan_with_progress, spawn_detached_worker, ExecutionOutcome,
+    ExecutionPlan, ShiftAction,
 };
 use gpu_shift_core::pci::GpuRole;
 use gpu_shift_core::theme::{DmsTheme, Rgb};
@@ -21,7 +22,7 @@ use ratatui::layout::{Alignment, Constraint, Direction, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{
-    Block, BorderType, Borders, Clear, List, ListItem, ListState, Paragraph, Wrap,
+    Block, BorderType, Borders, Clear, Gauge, List, ListItem, ListState, Paragraph, Wrap,
 };
 use ratatui::{Frame, Terminal};
 use std::fs::File;
@@ -114,6 +115,83 @@ enum ActiveModal {
 }
 
 const SETTINGS_ROWS: usize = 8;
+const SPINNER_FRAMES: &[&str] = &["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum TaskStatus {
+    Running,
+    Succeeded,
+    Failed,
+}
+
+#[derive(Debug, Clone)]
+struct TaskProgress {
+    title: String,
+    current_step: usize,
+    total_steps: usize,
+    step_desc: String,
+    status: TaskStatus,
+    started_at: Instant,
+    finished_secs: Option<u64>,
+}
+
+impl TaskProgress {
+    fn start(title: impl Into<String>, total_steps: usize) -> Self {
+        Self {
+            title: title.into(),
+            current_step: 0,
+            total_steps: total_steps.max(1),
+            step_desc: "准备执行...".into(),
+            status: TaskStatus::Running,
+            started_at: Instant::now(),
+            finished_secs: None,
+        }
+    }
+
+    fn elapsed_secs(&self) -> u64 {
+        self.finished_secs
+            .unwrap_or_else(|| self.started_at.elapsed().as_secs())
+    }
+
+    fn ratio(&self) -> f64 {
+        match self.status {
+            TaskStatus::Succeeded => 1.0,
+            _ => {
+                if self.total_steps == 0 {
+                    0.0
+                } else {
+                    let done_like = if self.status == TaskStatus::Running && self.current_step > 0 {
+                        (self.current_step as f64 - 0.35).max(0.08)
+                    } else {
+                        self.current_step as f64
+                    };
+                    (done_like / self.total_steps as f64).clamp(0.0, 0.99)
+                }
+            }
+        }
+    }
+}
+
+enum BgEvent {
+    Step {
+        current: usize,
+        total: usize,
+        desc: String,
+    },
+    Done(ExecutionOutcome),
+}
+
+fn parse_step_progress_line(line: &str) -> Option<(usize, usize, String)> {
+    let rest = line.strip_prefix('[')?;
+    let (nums, desc) = rest.split_once(']')?;
+    let (cur_s, tot_s) = nums.split_once('/')?;
+    let cur: usize = cur_s.trim().parse().ok()?;
+    let tot: usize = tot_s.trim().parse().ok()?;
+    if tot == 0 || cur == 0 || cur > tot {
+        return None;
+    }
+    Some((cur, tot, desc.trim().to_string()))
+}
 
 pub struct TuiApp {
     pub theme: DmsTheme,
@@ -126,7 +204,8 @@ pub struct TuiApp {
     last_refresh: Instant,
     last_log_poll: Instant,
     log_offset: u64,
-    bg_rx: Option<mpsc::Receiver<ExecutionOutcome>>,
+    bg_rx: Option<mpsc::Receiver<BgEvent>>,
+    task_progress: Option<TaskProgress>,
     menu_inner: Cell<Rect>,
     modal_outer: Cell<Rect>,
     modal_list_area: Cell<Rect>,
@@ -175,6 +254,7 @@ impl TuiApp {
             last_log_poll: Instant::now(),
             log_offset,
             bg_rx: None,
+            task_progress: None,
             menu_inner: Cell::new(Rect::default()),
             modal_outer: Cell::new(Rect::default()),
             modal_list_area: Cell::new(Rect::default()),
@@ -207,28 +287,99 @@ impl TuiApp {
                 let trimmed = line.trim_end();
                 if !trimmed.is_empty() {
                     self.push_log(trimmed.to_string());
+                    self.update_progress_from_log_line(trimmed);
                 }
             }
         }
     }
 
-    pub fn poll_bg_task(&mut self) {
-        let result = match &self.bg_rx {
-            Some(rx) => match rx.try_recv() {
-                Ok(out) => Some(Some(out)),
-                Err(mpsc::TryRecvError::Empty) => None,
-                Err(mpsc::TryRecvError::Disconnected) => Some(None),
-            },
-            None => None,
-        };
-        if let Some(maybe_out) = result {
-            self.bg_rx = None;
-            if let Some(out) = maybe_out {
-                for l in out.logs {
-                    self.push_log(l);
-                }
-                self.refresh();
+    fn update_progress_from_log_line(&mut self, line: &str) {
+        if let Some((cur, tot, desc)) = parse_step_progress_line(line) {
+            let tp = self
+                .task_progress
+                .get_or_insert_with(|| TaskProgress::start("后台任务", tot));
+            tp.current_step = cur;
+            tp.total_steps = tot;
+            tp.step_desc = desc;
+            tp.status = TaskStatus::Running;
+            tp.finished_secs = None;
+        } else if line.contains("== 操作完成 (rc=0) ==") {
+            if let Some(tp) = &mut self.task_progress {
+                tp.current_step = tp.total_steps;
+                tp.step_desc = "全部步骤执行完成".into();
+                tp.status = TaskStatus::Succeeded;
+                tp.finished_secs = Some(tp.started_at.elapsed().as_secs());
             }
+            self.refresh();
+        } else if line.contains("== 操作中止") {
+            if let Some(tp) = &mut self.task_progress {
+                tp.status = TaskStatus::Failed;
+                tp.finished_secs = Some(tp.started_at.elapsed().as_secs());
+            }
+            self.refresh();
+        } else if let Some(err) = line.strip_prefix("[ERROR]") {
+            if let Some(tp) = &mut self.task_progress {
+                tp.step_desc = err.trim().to_string();
+                tp.status = TaskStatus::Failed;
+                tp.finished_secs = Some(tp.started_at.elapsed().as_secs());
+            }
+        }
+    }
+
+    pub fn poll_bg_task(&mut self) {
+        let mut events = Vec::new();
+        let mut disconnected = false;
+        if let Some(rx) = &self.bg_rx {
+            loop {
+                match rx.try_recv() {
+                    Ok(ev) => events.push(ev),
+                    Err(mpsc::TryRecvError::Empty) => break,
+                    Err(mpsc::TryRecvError::Disconnected) => {
+                        disconnected = true;
+                        break;
+                    }
+                }
+            }
+        }
+        for ev in events {
+            match ev {
+                BgEvent::Step {
+                    current,
+                    total,
+                    desc,
+                } => {
+                    let tp = self
+                        .task_progress
+                        .get_or_insert_with(|| TaskProgress::start("后台任务", total));
+                    tp.current_step = current;
+                    tp.total_steps = total;
+                    tp.step_desc = desc;
+                    tp.status = TaskStatus::Running;
+                }
+                BgEvent::Done(out) => {
+                    self.bg_rx = None;
+                    for l in &out.logs {
+                        self.push_log(l.clone());
+                    }
+                    if let Some(tp) = &mut self.task_progress {
+                        tp.finished_secs = Some(tp.started_at.elapsed().as_secs());
+                        if out.ok {
+                            tp.current_step = tp.total_steps;
+                            tp.step_desc = "全部步骤执行完成".into();
+                            tp.status = TaskStatus::Succeeded;
+                        } else {
+                            tp.status = TaskStatus::Failed;
+                            if let Some(err_line) = out.logs.iter().rev().find(|l| l.contains("[ERROR]")) {
+                                tp.step_desc = err_line.trim_start_matches("[ERROR]").trim().to_string();
+                            }
+                        }
+                    }
+                    self.refresh();
+                }
+            }
+        }
+        if disconnected {
+            self.bg_rx = None;
         }
     }
 
@@ -453,6 +604,10 @@ impl TuiApp {
                             let args = action_to_cli_args(action);
                             match spawn_detached_worker(&args) {
                                 Ok(unit) => {
+                                    self.task_progress = Some(TaskProgress::start(
+                                        plan.summary.clone(),
+                                        plan.steps.len(),
+                                    ));
                                     self.push_log(format!(
                                         "[OK] 已提交脱离后台任务 ({unit})，日志写入 {}",
                                         self.config.log_file
@@ -468,6 +623,10 @@ impl TuiApp {
                             } else {
                                 let plan_clone = plan.clone();
                                 let log_file = self.config.log_file.clone();
+                                self.task_progress = Some(TaskProgress::start(
+                                    plan_clone.summary.clone(),
+                                    plan_clone.steps.len(),
+                                ));
                                 self.push_log(format!(
                                     "[INFO] 正在后台执行: {}（界面保持可交互）",
                                     plan_clone.summary
@@ -475,8 +634,20 @@ impl TuiApp {
                                 let (tx, rx) = mpsc::channel();
                                 self.bg_rx = Some(rx);
                                 std::thread::spawn(move || {
-                                    let out = execute_plan(&plan_clone, false, &log_file);
-                                    let _ = tx.send(out);
+                                    let tx_step = tx.clone();
+                                    let out = execute_plan_with_progress(
+                                        &plan_clone,
+                                        false,
+                                        &log_file,
+                                        |current, total, desc| {
+                                            let _ = tx_step.send(BgEvent::Step {
+                                                current,
+                                                total,
+                                                desc: desc.to_string(),
+                                            });
+                                        },
+                                    );
+                                    let _ = tx.send(BgEvent::Done(out));
                                 });
                             }
                         }
@@ -1233,9 +1404,14 @@ impl TuiApp {
     }
 
     fn draw_log_card(&self, f: &mut Frame, area: Rect) {
+        let title_text = match &self.task_progress {
+            Some(tp) if tp.status == TaskStatus::Running => " 任务执行进度 & 实时日志 ",
+            Some(_) => " 最近任务进度 & 实时日志 ",
+            None => " 实时日志与演练输出 ",
+        };
         let block = Block::default()
             .title(Span::styled(
-                " 实时日志与演练输出 ",
+                title_text,
                 Style::default().fg(rgb(self.theme.fg_muted)),
             ))
             .borders(Borders::ALL)
@@ -1243,15 +1419,83 @@ impl TuiApp {
             .border_style(Style::default().fg(rgb(self.theme.outline)))
             .style(Style::default().bg(rgb(self.theme.surface_low)));
 
-        let max_rows = area.height.saturating_sub(2) as usize;
+        let inner = block.inner(area);
+        f.render_widget(block, area);
+
+        let log_area = if let Some(tp) = &self.task_progress {
+            if inner.height >= 4 {
+                let split = Layout::default()
+                    .direction(Direction::Vertical)
+                    .constraints([Constraint::Length(1), Constraint::Length(1), Constraint::Min(1)])
+                    .split(inner);
+
+                let (icon, accent, status_label) = match tp.status {
+                    TaskStatus::Running => {
+                        let frame_idx = (tp.started_at.elapsed().as_millis() / 120) as usize
+                            % SPINNER_FRAMES.len();
+                        (SPINNER_FRAMES[frame_idx], rgb(self.theme.primary), "执行中")
+                    }
+                    TaskStatus::Succeeded => ("✓", rgb(self.theme.green), "已完成"),
+                    TaskStatus::Failed => ("✗", rgb(self.theme.error), "已中止"),
+                };
+
+                let header_cols = Layout::default()
+                    .direction(Direction::Horizontal)
+                    .constraints([Constraint::Min(10), Constraint::Length(14)])
+                    .split(split[0]);
+                let step_info = if tp.current_step > 0 {
+                    format!(
+                        "{} {} · [{}/{}] {}",
+                        icon, status_label, tp.current_step, tp.total_steps, tp.step_desc
+                    )
+                } else {
+                    format!("{} {} · {} — {}", icon, status_label, tp.title, tp.step_desc)
+                };
+                f.render_widget(
+                    Paragraph::new(Line::from(Span::styled(
+                        step_info,
+                        Style::default().fg(accent).add_modifier(Modifier::BOLD),
+                    ))),
+                    header_cols[0],
+                );
+                f.render_widget(
+                    Paragraph::new(Line::from(Span::styled(
+                        format!("耗时 {}s", tp.elapsed_secs()),
+                        Style::default().fg(rgb(self.theme.fg_muted)),
+                    )))
+                    .alignment(Alignment::Right),
+                    header_cols[1],
+                );
+
+                let ratio = tp.ratio();
+                let pct = (ratio * 100.0).round() as u16;
+                let gauge = Gauge::default()
+                    .gauge_style(
+                        Style::default()
+                            .fg(accent)
+                            .bg(rgb(self.theme.surface))
+                            .add_modifier(Modifier::BOLD),
+                    )
+                    .ratio(ratio)
+                    .label(format!("{pct}% ({}/{})", tp.current_step, tp.total_steps));
+                f.render_widget(gauge, split[1]);
+                split[2]
+            } else {
+                inner
+            }
+        } else {
+            inner
+        };
+
+        let max_rows = log_area.height as usize;
         let start = self.logs.len().saturating_sub(max_rows);
         let lines: Vec<Line> = self.logs[start..]
             .iter()
             .map(|l| colorize_log_line(l, &self.theme))
             .collect();
 
-        let para = Paragraph::new(lines).block(block).wrap(Wrap { trim: false });
-        f.render_widget(para, area);
+        let para = Paragraph::new(lines).wrap(Wrap { trim: false });
+        f.render_widget(para, log_area);
     }
 
     fn draw_footer(&self, f: &mut Frame, area: Rect) {
@@ -1775,5 +2019,33 @@ mod tests {
             modifiers: KeyModifiers::NONE,
         });
         assert!(app.modal.is_none());
+    }
+
+    #[test]
+    fn test_task_progress_parsing_and_render() {
+        assert_eq!(
+            parse_step_progress_line("[3/10] 解绑 0000:01:00.0 的当前驱动 (nvidia)"),
+            Some((3, 10, "解绑 0000:01:00.0 的当前驱动 (nvidia)".into()))
+        );
+        assert_eq!(parse_step_progress_line("[DRY-RUN 1/5] 测试"), None);
+        assert_eq!(parse_step_progress_line("[INFO] 普通日志"), None);
+
+        let mut app = TuiApp::new();
+        app.update_progress_from_log_line("[2/5] 卸载 NVIDIA 内核模块");
+        assert!(matches!(
+            app.task_progress.as_ref().map(|t| (&t.status, t.current_step, t.total_steps)),
+            Some((TaskStatus::Running, 2, 5))
+        ));
+
+        let backend = TestBackend::new(112, 38);
+        let mut terminal = Terminal::new(backend).unwrap();
+        terminal.draw(|f| app.draw(f)).unwrap();
+
+        app.update_progress_from_log_line("== 操作完成 (rc=0) ==");
+        assert!(matches!(
+            app.task_progress.as_ref().map(|t| (&t.status, t.current_step, t.total_steps)),
+            Some((TaskStatus::Succeeded, 5, 5))
+        ));
+        terminal.draw(|f| app.draw(f)).unwrap();
     }
 }
